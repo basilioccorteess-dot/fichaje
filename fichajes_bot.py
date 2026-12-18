@@ -119,6 +119,94 @@ def embed_ranking(data):
     return embed
 
 
+def quitar_tiempo(uid, segundos=None):
+    """Resta tiempo acumulado. Si segundos es None, lo deja a 0.
+    Devuelve (quitado, total_restante) o None si no tiene tiempo."""
+    data = cargar()
+    u = data["usuarios"].get(str(uid))
+    if not u or u.get("total", 0) <= 0:
+        return None
+    antes = u["total"]
+    u["total"] = 0 if segundos is None else max(0, antes - segundos)
+    guardar(data)
+    return antes - u["total"], u["total"]
+
+
+class QuitarHorasModal(discord.ui.Modal):
+    def __init__(self, usuario):
+        super().__init__(title="Eliminar horas")
+        self.usuario = usuario
+        self.horas = discord.ui.TextInput(
+            label="Horas a quitar",
+            placeholder="Ej: 2  (o escribe 'todo' para dejar a 0)",
+            required=False,
+            max_length=8,
+        )
+        self.minutos = discord.ui.TextInput(
+            label="Minutos a quitar",
+            placeholder="Ej: 30",
+            required=False,
+            max_length=4,
+        )
+        self.add_item(self.horas)
+        self.add_item(self.minutos)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        if not interaction.user.guild_permissions.administrator:
+            await interaction.response.send_message("❌ Solo los administradores pueden hacer esto.", ephemeral=True)
+            return
+
+        texto_h = self.horas.value.strip().lower().replace(",", ".")
+        texto_m = self.minutos.value.strip().replace(",", ".")
+
+        if texto_h == "todo":
+            segundos = None
+        else:
+            try:
+                h = float(texto_h) if texto_h else 0
+                m = float(texto_m) if texto_m else 0
+            except ValueError:
+                await interaction.response.send_message(
+                    "❌ Escribe solo números. Ejemplo: horas `2` y minutos `30`.", ephemeral=True
+                )
+                return
+            if h < 0 or m < 0 or (h == 0 and m == 0):
+                await interaction.response.send_message(
+                    "❌ Indica cuántas horas o minutos quitar (o escribe `todo` en horas).", ephemeral=True
+                )
+                return
+            segundos = h * 3600 + m * 60
+
+        resultado = quitar_tiempo(self.usuario.id, segundos)
+        if resultado is None:
+            await interaction.response.send_message(
+                f"⚠️ {self.usuario.mention} no tiene tiempo acumulado.",
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+
+        quitado, restante = resultado
+        await interaction.response.send_message(
+            f"🗑️ Se han quitado **{formatear(quitado)}** a {self.usuario.mention}.\n"
+            f"📊 Total acumulado ahora: **{formatear(restante)}**",
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+        await interaction.client.actualizar_paneles()
+
+
+class ElegirUsuarioView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=120)
+
+    @discord.ui.select(cls=discord.ui.UserSelect, placeholder="Elige al usuario", min_values=1, max_values=1)
+    async def elegir(self, interaction: discord.Interaction, select: discord.ui.UserSelect):
+        if not interaction.user.guild_permissions.administrator:
+            await interaction.response.send_message("❌ Solo los administradores pueden hacer esto.", ephemeral=True)
+            return
+        await interaction.response.send_modal(QuitarHorasModal(select.values[0]))
+
+
 # ---------- Botones del panel (persistentes) ----------
 class PanelView(discord.ui.View):
     def __init__(self):
@@ -156,6 +244,17 @@ class PanelView(discord.ui.View):
             f"⏱️ Esta sesión: **{formatear(sesion)}**\n"
             f"📊 Tu total: **{formatear(u['total'])}**",
             ephemeral=True,
+        )
+
+    @discord.ui.button(label="Eliminar horas", style=discord.ButtonStyle.secondary, emoji="🗑️", custom_id="fichajes:quitar")
+    async def quitar(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not interaction.user.guild_permissions.administrator:
+            await interaction.response.send_message(
+                "❌ Solo los administradores pueden eliminar horas.", ephemeral=True
+            )
+            return
+        await interaction.response.send_message(
+            "Elige al usuario al que quieres quitar horas:", view=ElegirUsuarioView(), ephemeral=True
         )
 
 
@@ -215,6 +314,7 @@ class FichajesBot(discord.Client):
     def __init__(self):
         super().__init__(intents=discord.Intents.default())
         self.tree = app_commands.CommandTree(self)
+        self._paneles_listos = False
 
     async def setup_hook(self):
         self.add_view(PanelView())  # los botones siguen funcionando tras reiniciar el bot
@@ -228,7 +328,7 @@ class FichajesBot(discord.Client):
             try:
                 canal = self.get_channel(p["canal"]) or await self.fetch_channel(p["canal"])
                 msg = await canal.fetch_message(p["mensaje"])
-                await msg.edit(embed=embed)
+                await msg.edit(embed=embed, view=PanelView())
                 vivos.append(p)
             except (discord.NotFound, discord.Forbidden):
                 continue
@@ -245,6 +345,9 @@ bot = FichajesBot()
 @bot.event
 async def on_ready():
     print(f"Conectado como {bot.user}")
+    if not bot._paneles_listos:
+        bot._paneles_listos = True
+        await bot.actualizar_paneles()  # los paneles antiguos reciben el botón nuevo
 
 
 @bot.tree.command(name="panelfichajes", description="Publica el panel con los botones de fichar (solo admins)")
