@@ -1,0 +1,5 @@
+token.txt
+fichajes.json
+__pycache__/
+*.pyc
+.env
